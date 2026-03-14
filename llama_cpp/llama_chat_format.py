@@ -483,7 +483,11 @@ class Jinja2ChatFormatter(ChatFormatter):
         # Let caller-provided kwargs extend the template context.
         # If a caller intentionally passes a same-name key, it will override the
         # defaults above. This is useful for model-specific template variables.
+        # `chat_template_kwargs` is a per-request dict whose entries are
+        # unpacked into the template context.
+        chat_template_kwargs = kwargs.pop("chat_template_kwargs", None) or {}
         template_kwargs.update(kwargs)
+        template_kwargs.update(chat_template_kwargs)
 
         prompt = self._template.render(**template_kwargs)
 
@@ -871,6 +875,7 @@ def chat_formatter_to_chat_completion_handler(
             function_call=function_call,
             tools=tools,
             tool_choice=tool_choice,
+            **({k: v for k, v in kwargs.items() if k == "chat_template_kwargs"}),
         )
 
         # Seamlessly append the partial assistant text to the standard generated Jinja template
@@ -1062,10 +1067,12 @@ def hf_tokenizer_config_to_chat_formatter(
                     role="assistant", content=""
                 ),
             ]
+        chat_template_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
         prompt = env.render(
             messages=messages,
             bos_token=bos_token,
             eos_token=eos_token,
+            **chat_template_kwargs,
         )
         return ChatFormatterResponse(
             prompt=prompt, stop=[eos_token, bos_token], added_special=True
