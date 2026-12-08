@@ -988,6 +988,7 @@ def chat_formatter_to_chat_completion_handler(
             reasoning_budget_message=reasoning_budget_message,
             reasoning_start_in_prompt=reasoning_start_in_prompt,
             reasoning_start_max_tokens=reasoning_start_max_tokens,
+            **({"special": kwargs["special"]} if "special" in kwargs else {}),
         )
         if tool is not None:
             tool_name = tool["function"]["name"]

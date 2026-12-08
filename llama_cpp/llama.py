@@ -3466,6 +3466,7 @@ class Llama:
         reasoning_start_in_prompt: bool = False,
         reasoning_start_max_tokens: Optional[int] = 32,
         ignore_eos: bool = False,
+        special: bool = False,
     ) -> Union[
         Iterator[CreateCompletionResponse], Iterator[CreateCompletionStreamResponse]
     ]:
@@ -3677,18 +3678,18 @@ class Llama:
                 not ignore_eos
                 and llama_cpp_lib.llama_vocab_is_eog(self._model.vocab, token)
             ):
-                text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
+                text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens, special=special)
                 finish_reason = "stop"
                 break
 
             if self._abort_event.is_set():
-                text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
+                text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens, special=special)
                 finish_reason = "abort"
                 break
 
             completion_tokens.append(token)
 
-            all_text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
+            all_text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens, special=special)
 
             # Contains multi-byte UTF8
             for k, char in enumerate(all_text[-3:]):
@@ -3715,6 +3716,7 @@ class Llama:
                 remaining_text = self.detokenize(
                     remaining_tokens,
                     prev_tokens=prompt_tokens + completion_tokens[:returned_tokens],
+                    special=special,
                 )
                 remaining_length = len(remaining_text)
 
@@ -3742,6 +3744,7 @@ class Llama:
                                 [token],
                                 prev_tokens=prompt_tokens
                                 + completion_tokens[:returned_tokens],
+                                special=special,
                             )
                         )
                         # Check if stop sequence is in the token
@@ -3753,12 +3756,14 @@ class Llama:
                             [token],
                             prev_tokens=prompt_tokens
                             + completion_tokens[:returned_tokens],
+                            special=special,
                         ).decode("utf-8", errors="ignore")
                         text_offset = len(prompt) + len(
                             self.detokenize(
                                 completion_tokens[:returned_tokens],
                                 prev_tokens=prompt_tokens
                                 + completion_tokens[:returned_tokens],
+                                special=special,
                             ).decode("utf-8", errors="ignore")
                         )
                         token_offset = len(prompt_tokens) + returned_tokens
@@ -3774,7 +3779,7 @@ class Llama:
                             )
                         )
                         top_logprob = {
-                            self.detokenize([i]).decode(
+                            self.detokenize([i], special=special).decode(
                                 "utf-8", errors="ignore"
                             ): logprob
                             for logprob, i in sorted_logprobs[:logprobs]
@@ -3786,6 +3791,7 @@ class Llama:
                                     [token],
                                     prev_tokens=prompt_tokens
                                     + completion_tokens[:returned_tokens],
+                                    special=special,
                                 ).decode("utf-8", errors="ignore")
                             ],
                             "text_offset": [text_offset],
@@ -3804,6 +3810,7 @@ class Llama:
                                         [token],
                                         prev_tokens=prompt_tokens
                                         + completion_tokens[:returned_tokens],
+                                        special=special,
                                     ).decode("utf-8", errors="ignore"),
                                     "index": 0,
                                     "logprobs": logprobs_or_none,
@@ -3820,6 +3827,7 @@ class Llama:
                                     remaining_tokens[:i],
                                     prev_tokens=prompt_tokens
                                     + completion_tokens[:returned_tokens],
+                                    special=special,
                                 )
                                 ts = bs.decode("utf-8")
                                 decode_success = True
@@ -3855,19 +3863,19 @@ class Llama:
                         }
 
             if len(completion_tokens) >= max_tokens:
-                text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
+                text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens, special=special)
                 finish_reason = "length"
                 break
 
         if stopping_criteria is not None and stopping_criteria(
             self._input_ids, self._scores[-1, :]
         ):
-            text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
+            text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens, special=special)
             finish_reason = "stop"
 
         # If the abort is triggered externally, force the `finish_reason` to be changed to "abort".
         if self._abort_event.is_set():
-            text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens)
+            text = self.detokenize(completion_tokens, prev_tokens=prompt_tokens, special=special)
             finish_reason = "abort"
 
         if stream:
@@ -3875,6 +3883,7 @@ class Llama:
             remaining_text = self.detokenize(
                 remaining_tokens,
                 prev_tokens=prompt_tokens + completion_tokens[:returned_tokens],
+                special=special,
             )
             any_stop = [s for s in stop_sequences if s in remaining_text]
             if len(any_stop) > 0:
@@ -3888,6 +3897,7 @@ class Llama:
                     self.detokenize(
                         [token],
                         prev_tokens=prompt_tokens + completion_tokens[:returned_tokens],
+                        special=special,
                     )
                 )
 
@@ -3895,7 +3905,7 @@ class Llama:
                 if logprobs is not None:
                     if token == bos_token_id:
                         continue
-                    token_str = self.detokenize([token]).decode(
+                    token_str = self.detokenize([token], special=special).decode(
                         "utf-8", errors="ignore"
                     )
                     text_offset = len(prompt) + len(
@@ -3903,6 +3913,7 @@ class Llama:
                             completion_tokens[:returned_tokens],
                             prev_tokens=prompt_tokens
                             + completion_tokens[:returned_tokens],
+                            special=special,
                         )
                     )
                     token_offset = len(prompt_tokens) + returned_tokens - 1
@@ -3918,13 +3929,13 @@ class Llama:
                         )
                     )
                     top_logprob = {
-                        self.detokenize([i]).decode("utf-8", errors="ignore"): logprob
+                        self.detokenize([i], special=special).decode("utf-8", errors="ignore"): logprob
                         for logprob, i in sorted_logprobs[:logprobs]
                     }
                     top_logprob.update({token_str: current_logprobs[int(token)]})
                     logprobs_or_none = {
                         "tokens": [
-                            self.detokenize([token]).decode("utf-8", errors="ignore")
+                            self.detokenize([token], special=special).decode("utf-8", errors="ignore")
                         ],
                         "text_offset": [text_offset],
                         "token_logprobs": [current_logprobs[int(token)]],
@@ -3932,7 +3943,7 @@ class Llama:
                     }
 
                 if token_end_position >= end:
-                    last_text = self.detokenize([token])
+                    last_text = self.detokenize([token], special=special)
                     if token_end_position == end - 1:
                         break
                     returned_tokens += 1
@@ -3961,7 +3972,7 @@ class Llama:
                     "model": model_name,
                     "choices": [
                         {
-                            "text": self.detokenize([token]).decode(
+                            "text": self.detokenize([token], special=special).decode(
                                 "utf-8", errors="ignore"
                             ),
                             "index": 0,
@@ -4026,7 +4037,7 @@ class Llama:
                 all_tokens = completion_tokens
 
             all_token_strs = [
-                self.detokenize([token], prev_tokens=all_tokens[:i]).decode(
+                self.detokenize([token], prev_tokens=all_tokens[:i], special=special).decode(
                     "utf-8", errors="ignore"
                 )
                 for i, token in enumerate(all_tokens)
@@ -4041,7 +4052,7 @@ class Llama:
                 text_offsets.append(
                     text_offset
                     + len(
-                        self.detokenize(all_tokens[:idx]).decode(
+                        self.detokenize(all_tokens[:idx], special=special).decode(
                             "utf-8", errors="ignore"
                         )
                     )
@@ -4054,7 +4065,7 @@ class Llama:
                 )
                 token_logprobs.append(logprobs_token[int(token)])
                 top_logprob: Optional[Dict[str, float]] = {
-                    self.detokenize([i], prev_tokens=all_tokens[:idx]).decode(
+                    self.detokenize([i], prev_tokens=all_tokens[:idx], special=special).decode(
                         "utf-8", errors="ignore"
                     ): logprob
                     for logprob, i in sorted_logprobs[:logprobs]
@@ -4147,6 +4158,7 @@ class Llama:
         reasoning_start_in_prompt: bool = False,
         reasoning_start_max_tokens: Optional[int] = 32,
         ignore_eos: bool = False,
+        special: bool = False,
     ) -> Union[CreateCompletionResponse, Iterator[CreateCompletionStreamResponse]]:
         """Generate text from a prompt.
 
@@ -4187,6 +4199,7 @@ prompt: The prompt to generate text from.
             adaptive-decay: Adaptive-p: decay rate for target adaptation over time. lower values are more reactive, higher values are more stable. (valid range 0.0 to 0.99) (default: %.2f)
             use_infill: Determines whether to activate the specialized fill-in-the-middle sampler that consolidates probabilities of tokens sharing common prefixes to ensure the generated text coherently bridges the gap between the prefix and suffix.
             ignore_eos: If True, do not stop on end-of-generation tokens. This does not mask their logits.
+            special: If True, render special/control tokens (e.g. Qwen4 `<think>`/`</think>`) in the generated text.
             model: The name to use for the model in the completion object.
             stopping_criteria: A list of stopping criteria to use.
             logit_bias: A logit bias to use.
@@ -4256,6 +4269,7 @@ prompt: The prompt to generate text from.
             adaptive_decay=adaptive_decay,
             use_infill=use_infill,
             ignore_eos=ignore_eos,
+            special=special,
             model=model,
             stopping_criteria=stopping_criteria,
             logit_bias=logit_bias,
@@ -4539,6 +4553,7 @@ prompt: The prompt to generate text from.
         reasoning_start_in_prompt: bool = False,
         reasoning_start_max_tokens: Optional[int] = 32,
         chat_template_kwargs: Optional[Dict[str, str]] = None,
+        special: bool = False,
     ) -> Union[
         CreateChatCompletionResponse, Iterator[CreateChatCompletionStreamResponse]
     ]:
@@ -4604,6 +4619,7 @@ prompt: The prompt to generate text from.
                 Optionally accepts "layer_start" (int, defaults to 1) and "layer_end" (int, defaults to the model's total layer count).
                 Note: The length of the "data" list MUST be at least `n_embd * layer_end`, with zero-padding for any skipped early layers.
             chat_template_kwargs: Additional keyword arguments to pass to the Jinja chat template. For example: {"enable_thinking": "false"}.
+            special: If True, render special/control tokens (e.g. Qwen4 `<think>`/`</think>`) in the generated message content.
 
         Returns:
             Generated chat completion or a stream of chat completion chunks.
@@ -4673,6 +4689,7 @@ prompt: The prompt to generate text from.
             reasoning_start_in_prompt=reasoning_start_in_prompt,
             reasoning_start_max_tokens=reasoning_start_max_tokens,
             **({"chat_template_kwargs": chat_template_kwargs} if chat_template_kwargs is not None else {}),
+            **({"special": special} if special else {}),
         )
 
     def create_chat_completion_openai_v1(
