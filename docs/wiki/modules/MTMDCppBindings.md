@@ -2,7 +2,7 @@
 title: MTMD ctypes Bindings
 module_name: llama_cpp.mtmd_cpp
 source_file: llama_cpp/mtmd_cpp.py
-last_updated: 2026-11-30
+last_updated: 2026-12-13
 version_target: "latest"
 ---
 
@@ -54,10 +54,51 @@ borrowed embedding/output buffers before the owning context is reused or freed.
 `mtmd_helper_get_n_tokens` counts input rows; `mtmd_helper_get_n_pos` counts decoder
 positions. These counts can differ for M-RoPE models.
 
+If `mtmd_init_from_file` returns NULL, check the native log. For example,
+DeepSeek-OCR projectors require tile counts within `0 <= min <= max <= 256`.
+For `mtmd_tokenize`, check the marker count before calling. A mismatch can
+return code `2`, the same code as a clip too short for audio preprocessing.
+
 For Qwen3-Omni projectors with deepstack vision, the native encoder pads each
 audio embedding row to the wider vision row width. After `mtmd_encode_chunk`
 succeeds, pass `mtmd_get_output_embd(ctx)` directly to the decode helper.
 The returned buffer already includes the padding.
+
+## Media decoding options
+
+In 0.4.11, MTMD switched from `stb_image` to Wuffs for JPEG, PNG, GIF, BMP,
+TGA and binary PNM images (PPM P6 and PGM P5). The ctypes signatures and
+media detection order stayed the same.
+After checking for audio, the helpers try the image decoder.
+
+- `mtmd_helper_get_media_meta` reads the image dimensions without decoding a full RGB bitmap.
+- `mtmd_helper_bitmap_init_from_file` and `mtmd_helper_bitmap_init_from_buf` decode to RGBA, then discard alpha to preserve the previous RGB values. For a transparent image, this differs from the [default chat loader](LlamaMultimodal.md#image-inputs), which composites a background first.
+
+If Wuffs cannot read the input, MTMD checks for WebP. It decodes WebP as
+a single image using FFmpeg when built with `MTMD_VIDEO`. Put `ffmpeg` and
+`ffprobe` on `PATH` or set `options.video_params.ffmpeg_bin_dir`. Builds
+without built-in video support can use a custom decoder for WebP.
+Other unrecognized inputs fall through to video detection, so an unsupported
+still image may be classified as video or rejected.
+
+Start with the native defaults and set only the options you need. For example,
+to decode video frames at their stored dimensions and resample separate audio
+with a windowed sinc filter, prepare the options before loading media.
+
+```python
+from llama_cpp import mtmd_cpp as mtmd
+
+options = mtmd.mtmd_helper_init_opt_default()
+options.video_params.no_soundtrack = True
+options.video_params.no_pixel_aspect = True
+options.audio_resample_sinc = True
+```
+
+Pass `options` to `mtmd_helper_bitmap_init_from_file` or
+`mtmd_helper_bitmap_init_from_buf`. For handler defaults, pass
+`mtmd_helper_init_opt=options` when constructing `MTMDBaseHandler`.
+All three flags default to `False`. The sinc filter applies to standalone
+audio. Video decoders supply their own soundtrack samples at the requested rate.
 
 Video options accept a `mtmd_helper_video_decoder` callback table. See the
 [custom decoder contract and runnable example](LlamaMultimodal.md#custom-video-decoders).
@@ -87,6 +128,13 @@ if mtmd.mtmd_helper_get_media_meta(buffer, len(buffer), options, ctypes.byref(me
 print(mtmd.mtmd_helper_media_type(metadata.type).name)
 print(metadata.width, metadata.height, metadata.sample_rate, metadata.duration, metadata.n_frames)
 ```
+
+For video, the probe returns display dimensions by default. Set
+`options.video_params.no_pixel_aspect = True` before the query to prefer
+`stored_width` and `stored_height` from the decoder. For audio, the probe
+always reports the source sample rate, regardless of the resampling option.
+
+## Audio generation
 
 The TTS input ABI includes `speed` (default `1.0`) and `loudness` (default `0.0`,
 model-defined loudness). Zero-initializing the structure leaves an invalid
@@ -137,5 +185,8 @@ when the backbone context cannot run the model, including insufficient capacity.
 [`mtmd_cpp.py`](../../../llama_cpp/mtmd_cpp.py) documents signatures, callbacks,
 return codes and ownership next to their original C declarations. The matching
 [vendor headers](../../../vendor/llama.cpp/tools/mtmd/mtmd-helper.h) define the
-helper ABI. Use a library built from the matching vendor revision: MTMD helpers
-can change structure layouts and are not a stable ABI.
+helper ABI. Rebuild custom libraries from the vendor revision bundled with
+your Python checkout. The layouts of `mtmd_helper_video_stream_info`,
+`mtmd_helper_video_init_params` and `mtmd_helper_init_opt` must match even
+when you use the default settings. The native helpers pass structures by
+value, so a size mismatch can corrupt memory even when every symbol resolves.

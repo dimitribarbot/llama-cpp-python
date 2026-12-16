@@ -305,7 +305,11 @@ class MTMDBaseHandler:
         )
 
         if self.mtmd_ctx is None:
-            raise ValueError(f"{self.log_prefix}(_init_mtmd_context): Failed to load mtmd context from: {self.mmproj_path}")
+            raise ValueError(
+                f"{self.log_prefix}(_init_mtmd_context): Failed to load mtmd context from: {self.mmproj_path}. "
+                "Check the model/projector pairing and native logs for invalid preprocessing settings "
+                "such as image tile limits."
+            )
         self.media_marker = self._mtmd_cpp.mtmd_get_marker(self.mtmd_ctx).decode("utf-8")
         self.capabilities = self._query_capabilities(llama_model)
 
@@ -432,31 +436,98 @@ class MTMDBaseHandler:
         """Release the projector and its dependent resources."""
         self.close()
 
+    def _validate_mtmd_inputs(
+        self,
+        *,
+        text: str,
+        bitmaps: Optional[List[Any]] = None,
+    ) -> None:
+        """Check the context, text and one-to-one media marker mapping."""
+        if self.mtmd_ctx is None:
+            raise ValueError(
+                f"{self.log_prefix}(_validate_mtmd_inputs): mtmd context not initialized."
+            )
+
+        if not isinstance(text, str):
+            raise TypeError(
+                f"{self.log_prefix}(_validate_mtmd_inputs): text must be str, "
+                f"got {type(text).__name__}."
+            )
+
+        if not self.media_marker:
+            raise ValueError(
+                f"{self.log_prefix}(_validate_mtmd_inputs): media marker must not be empty."
+            )
+
+        if bitmaps is None:
+            bitmaps = []
+
+        marker_count = text.count(self.media_marker)
+        bitmap_count = len(bitmaps)
+
+        if marker_count != bitmap_count:
+            raise ValueError(
+                f"{self.log_prefix}(_validate_mtmd_inputs): media marker mismatch\n"
+                f"- marker_count={marker_count}\n"
+                f"- bitmap_count={bitmap_count}\n"
+                f"- media_marker={self.media_marker!r}\n"
+                "The rendered prompt must contain exactly one media marker per decoded media input."
+            )
+
+        for i, bitmap in enumerate(bitmaps):
+            if bitmap is None:
+                raise ValueError(
+                    f"{self.log_prefix}(_validate_mtmd_inputs): bitmap[{i}] is None."
+                )
+
+    @staticmethod
+    def _tokenization_error_hint(status: int, *, from_parts: bool = False) -> str:
+        """Explain native tokenization failures for marker and ordered-part inputs."""
+        if status == 1:
+            if from_parts:
+                return "Each input part must contain either text or a bitmap."
+            return "Media marker count mismatch. Use one marker per media item."
+        if status == 2:
+            return ("Media preprocessing failed. Check that audio is long enough, images or video frames "
+                    "are valid, and the projector supports the input.")
+        return "Check the native MTMD logs for details."
+
     def tokenize_parts(self, model: llama_core.Llama, parts: Sequence[Union[str, bytes]],
                        *, add_special: bool = True, parse_special: bool = True,
-                       allow_video: bool = False, video_no_soundtrack: Optional[bool] = None):
+                       allow_video: bool = False, video_no_soundtrack: Optional[bool] = None,
+                       video_no_pixel_aspect: Optional[bool] = None, audio_resample_sinc: Optional[bool] = None):
         """Tokenize ordered str/bytes parts without manually inserting media markers."""
         return self.tokenize(model, None, parts=parts, add_special=add_special,
                              parse_special=parse_special, allow_video=allow_video,
-                             video_no_soundtrack=video_no_soundtrack)
+                             video_no_soundtrack=video_no_soundtrack,
+                             video_no_pixel_aspect=video_no_pixel_aspect, audio_resample_sinc=audio_resample_sinc)
 
     @contextmanager
     def tokenize(self, model: llama_core.Llama, prompt: Optional[str],
                  media: Sequence[bytes] = (), *, parts: Optional[Sequence[Union[str, bytes]]] = None,
                  add_special: bool = True, parse_special: bool = True,
-                 allow_video: bool = False, video_no_soundtrack: Optional[bool] = None):
+                 allow_video: bool = False, video_no_soundtrack: Optional[bool] = None,
+                 video_no_pixel_aspect: Optional[bool] = None, audio_resample_sinc: Optional[bool] = None):
         """Yield scoped chunks from text/ordered media bytes, or explicit str/bytes parts.
 
         Text prompts need one native media marker per payload. Special-token flags
         apply to text. Set allow_video to accept encoded video on a compatible
-        projector. video_no_soundtrack overrides the handler's soundtrack
-        setting for this request only. None inherits the handler setting.
+        projector. video_no_soundtrack skips video audio, video_no_pixel_aspect
+        uses stored dimensions, and audio_resample_sinc enables windowed sinc
+        resampling. Each override applies to this request only. None inherits
+        the handler setting.
         The model and handler must stay open and must not be used concurrently.
         """
         if not isinstance(allow_video, bool):
             raise TypeError("allow_video must be bool")
-        if video_no_soundtrack is not None and not isinstance(video_no_soundtrack, bool):
-            raise TypeError("video_no_soundtrack must be bool or None")
+        overrides = {}
+        for name, value in (("video_no_soundtrack", video_no_soundtrack),
+                            ("video_no_pixel_aspect", video_no_pixel_aspect),
+                            ("audio_resample_sinc", audio_resample_sinc)):
+            if value is not None:
+                if not isinstance(value, bool):
+                    raise TypeError(f"{name} must be bool or None")
+                overrides[name] = value
         with self._mtmd_lock:
             self._init_mtmd_context(model)
             if parts is not None and (prompt is not None or media):
@@ -469,10 +540,7 @@ class MTMDBaseHandler:
 
                     def bitmap(payload):
                         """Keep decoded bitmaps and their lazy video readers alive during tokenization."""
-                        if video_no_soundtrack is None:
-                            image, video = self._create_bitmap_from_bytes(payload)
-                        else:
-                            image, video = self._create_bitmap_from_bytes(payload, video_no_soundtrack)
+                        image, video = self._create_bitmap_from_bytes(payload, **overrides)
                         if video:
                             cleanup.callback(native.mtmd_helper_video_free, video)
                         if image:
@@ -516,13 +584,15 @@ class MTMDBaseHandler:
                     else:
                         if not isinstance(prompt, str):
                             raise TypeError("prompt must be a text string")
+                        self._validate_mtmd_inputs(text=prompt, bitmaps=bitmaps)
                         encoded = prompt.encode("utf-8")
                         text = native.mtmd_input_text(encoded, len(encoded), add_special, parse_special)
                         pointers = (native.mtmd_bitmap_p_ctypes * len(bitmaps))(*bitmaps)
                         status = native.mtmd_tokenize(self.mtmd_ctx, chunks, ctypes.byref(text),
                                                       pointers, len(bitmaps))
                     if status != 0:
-                        raise ValueError(f"MTMD tokenization failed: {status}; check media markers")
+                        hint = self._tokenization_error_hint(status, from_parts=parts is not None)
+                        raise ValueError(f"MTMD tokenization failed (code {status}). {hint}")
                     request = MTMDInputChunks(self, chunks)
                     yield request
             finally:
@@ -609,12 +679,14 @@ class MTMDBaseHandler:
                 flush()
             return tuple(result[i] for i in range(len(chunks)))
 
-    def _create_bitmap_from_bytes(self, media_bytes: bytes, video_no_soundtrack: Optional[bool] = None):
+    def _create_bitmap_from_bytes(self, media_bytes: bytes, video_no_soundtrack: Optional[bool] = None,
+                                  *, video_no_pixel_aspect: Optional[bool] = None,
+                                  audio_resample_sinc: Optional[bool] = None):
         """
         Constructs an mtmd_bitmap structure from a raw byte buffer containing media data.
 
         Supported formats:
-          - Images (via stb_image): jpg, png, bmp, etc.
+          - Images: JPEG, PNG, GIF, BMP, TGA and binary PPM/PGM via Wuffs. WebP uses the video decoder.
           - Audio (via miniaudio): wav, mp3, flac.
           - Video: uses a custom decoder, or MTMD_VIDEO with ffmpeg/ffprobe.
 
@@ -638,9 +710,15 @@ class MTMDBaseHandler:
         buf = (ctypes.c_uint8 * len(media_bytes)).from_buffer_copy(media_bytes)
 
         options = self._mtmd_helper_init_opt
-        if video_no_soundtrack is not None:
+        if any(v is not None for v in (video_no_soundtrack, video_no_pixel_aspect, audio_resample_sinc)):
+            # Keep the handler's decoder and defaults intact across requests.
             options = type(options).from_buffer_copy(options)
-            options.video_params.no_soundtrack = video_no_soundtrack
+            if video_no_soundtrack is not None:
+                options.video_params.no_soundtrack = video_no_soundtrack
+            if video_no_pixel_aspect is not None:
+                options.video_params.no_pixel_aspect = video_no_pixel_aspect
+            if audio_resample_sinc is not None:
+                options.audio_resample_sinc = audio_resample_sinc
         wrapper = self._mtmd_cpp.mtmd_helper_bitmap_init_from_buf(
             self.mtmd_ctx,
             buf,
@@ -653,11 +731,13 @@ class MTMDBaseHandler:
             if wrapper.video_ctx:
                 self._mtmd_cpp.mtmd_helper_video_free(wrapper.video_ctx)
 
-            raise ValueError(
-                f"{self.log_prefix}(_create_bitmap_from_bytes): "
-                "Failed to load media from bytes "
+            message = (
+                f"{self.log_prefix}(_create_bitmap_from_bytes): Failed to load media from bytes "
                 "(unsupported media format, corrupted data, or missing helper support)."
             )
+            if self.is_support_vision:
+                message += " For images, try JPEG, PNG, GIF, BMP, TGA or binary PPM/PGM. WebP requires a video decoder."
+            raise ValueError(message)
 
         return wrapper.bitmap, wrapper.video_ctx
 
@@ -2095,63 +2175,6 @@ class MTMDChatHandler(MTMDBaseHandler):
             media_items=media_items,
         )
 
-    def _validate_mtmd_inputs(
-        self,
-        *,
-        text: str,
-        bitmaps: Optional[List[Any]] = None,
-    ) -> None:
-        """
-        Validate Python-side MTMD tokenizer inputs before calling mtmd_tokenize.
-
-        This mirrors the most important checks in llama.cpp mtmd_tokenizer:
-        - mtmd context must be initialized
-        - rendered text must be a string
-        - media marker must not be empty
-        - media marker count must match bitmap count
-        - bitmap entries must not be None
-
-        Pure text input is valid:
-            bitmaps is None or []
-            marker_count == 0
-        """
-        if self.mtmd_ctx is None:
-            raise ValueError(
-                f"{self.log_prefix}(_validate_mtmd_inputs): mtmd context not initialized."
-            )
-
-        if not isinstance(text, str):
-            raise TypeError(
-                f"{self.log_prefix}(_validate_mtmd_inputs): text must be str, "
-                f"got {type(text).__name__}."
-            )
-
-        if not self.media_marker:
-            raise ValueError(
-                f"{self.log_prefix}(_validate_mtmd_inputs): media marker must not be empty."
-            )
-
-        if bitmaps is None:
-            bitmaps = []
-
-        marker_count = text.count(self.media_marker)
-        bitmap_count = len(bitmaps)
-
-        if marker_count != bitmap_count:
-            raise ValueError(
-                f"{self.log_prefix}(_validate_mtmd_inputs): media marker mismatch\n"
-                f"- marker_count={marker_count}\n"
-                f"- bitmap_count={bitmap_count}\n"
-                f"- media_marker={self.media_marker!r}\n"
-                "The rendered prompt must contain exactly one media marker per decoded media input."
-            )
-
-        for i, bitmap in enumerate(bitmaps):
-            if bitmap is None:
-                raise ValueError(
-                    f"{self.log_prefix}(_validate_mtmd_inputs): bitmap[{i}] is None."
-                )
-
     def _mtmd_tokenize(
         self,
         llama: "llama_core.Llama",
@@ -2236,9 +2259,7 @@ class MTMDChatHandler(MTMDBaseHandler):
                     f"- supports_vision={self.is_support_vision}\n"
                     f"- supports_audio={self.is_support_audio}\n"
                     f"- supports_video={self.is_support_video}\n"
-                    "Possible causes: marker/bitmap mismatch, invalid image/audio data, "
-                    "unsupported vision/audio projector, failed media preprocessing, "
-                    "or text tokenization failure."
+                    f"{self._tokenization_error_hint(result)}"
                 )
 
             # Transfer ownership only after success; caller-provided chunks are borrowed.
@@ -2399,7 +2420,8 @@ class MTMDChatHandler(MTMDBaseHandler):
                 os.path.realpath(self.mmproj_path), projector_stat.st_size, projector_stat.st_mtime_ns,
                 self.image_min_tokens, self.image_max_tokens,
                 float(video_params.fps_target), int(video_params.timestamp_interval_ms),
-                bool(video_params.no_soundtrack), self._video_decoder_cache_key,
+                bool(video_params.no_soundtrack), bool(video_params.no_pixel_aspect),
+                bool(self._mtmd_helper_init_opt.audio_resample_sinc), self._video_decoder_cache_key,
             )
 
             for i in range(n_chunks):

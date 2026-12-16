@@ -118,6 +118,10 @@ def test_full_chat_tokenization_keeps_special_tokens_across_turns(chat_tokenizer
     # Both calls describe a full chat, even when the decoder already holds history.
     assert observed == [(prompt.encode(), True, True, len(bitmaps)) for prompt in
                         (text, text + "\nassistant: hello\nuser: again")]
+    handler._mtmd_cpp.mtmd_tokenize.side_effect = [1, 2]
+    for hint in ("marker count mismatch", "audio is long enough"):
+        with pytest.raises(ValueError, match=hint):
+            handler._mtmd_tokenize(llm, text, bitmaps, chunks)
 
 
 @pytest.mark.parametrize("add_bos, add_eos", [(False, False), (True, False), (False, True), (True, True)])
@@ -735,12 +739,14 @@ def native_chunks(mtmd):
         mtmd.mtmd_input_chunks_free(chunks)
 
 
-VIDEO_DEFAULTS = dict(fps_target=4.0, ffmpeg_bin_dir=None, timestamp_interval_ms=5000, no_soundtrack=False, decoder=None)
+VIDEO_DEFAULTS = dict(fps_target=4.0, ffmpeg_bin_dir=None, timestamp_interval_ms=5000,
+                      no_soundtrack=False, decoder=None, no_pixel_aspect=False)
 
 
 @pytest.mark.parametrize("name, expected, free", [
     ("mtmd_helper_video_init_params", VIDEO_DEFAULTS, None),
-    ("mtmd_helper_init_opt", {"video_params." + key: value for key, value in VIDEO_DEFAULTS.items()}, None),
+    ("mtmd_helper_init_opt", {"audio_resample_sinc": False,
+                              **{"video_params." + key: value for key, value in VIDEO_DEFAULTS.items()}}, None),
     ("mtmd_audio_stream_params", dict(step_ms=320, prompt=None, n_prompt=0), "mtmd_audio_stream_free"),
     ("mtmd_gen_state_params", dict(seed=0xFFFFFFFF), "mtmd_gen_state_free"),
     ("mtmd_helper_gen_audio_inp", dict(stream=False, seq_id=0, prompt=None, prompt_len=0,
@@ -756,10 +762,12 @@ def test_mtmd_parameter_defaults(mtmd, name, expected, free):
         assert getattr(mtmd, name)._fields_ == [
             ("fps_target", ctypes.c_float), ("ffmpeg_bin_dir", ctypes.c_char_p),
             ("timestamp_interval_ms", ctypes.c_int64), ("no_soundtrack", ctypes.c_bool),
-            ("decoder", ctypes.POINTER(mtmd.mtmd_helper_video_decoder)),
+            ("decoder", ctypes.POINTER(mtmd.mtmd_helper_video_decoder)), ("no_pixel_aspect", ctypes.c_bool),
         ]
     elif name == "mtmd_helper_init_opt":
-        assert getattr(mtmd, name)._fields_ == [("video_params", mtmd.mtmd_helper_video_init_params)]
+        assert getattr(mtmd, name)._fields_ == [
+            ("video_params", mtmd.mtmd_helper_video_init_params), ("audio_resample_sinc", ctypes.c_bool),
+        ]
     params = default()
     for field, expected_value in expected.items():
         actual = attrgetter(field)(params)
@@ -831,7 +839,7 @@ def test_mtmd_custom_video_decoder_failure_cleanup(mtmd, failure):
     assert ctypes.cast(address, ctypes.POINTER(ctypes.c_float))[:2] == [0.25, -0.25]
 
 
-@pytest.mark.parametrize("kind", ["image", "audio", "video", "unknown"])
+@pytest.mark.parametrize("kind", ["JPEG", "PNG", "GIF", "BMP", "audio", "video", "unknown"])
 def test_mtmd_media_metadata(mtmd, kind):
     import io
     import wave
@@ -841,9 +849,9 @@ def test_mtmd_media_metadata(mtmd, kind):
     @mtmd.mtmd_helper_video_decoder_open
     def open_decoder(user, path, data, size, info):
         events.append("open")
-        if kind == "unknown":
+        if kind != "video":
             return None
-        info[0] = mtmd.mtmd_helper_video_stream_info(16, 8, 2, 4, 2)
+        info[0] = mtmd.mtmd_helper_video_stream_info(16, 8, 2, 4, 2, stored_width=12, stored_height=6)
         return 1
     @mtmd.mtmd_helper_video_decoder_read_frame
     def read_frame(*args):
@@ -856,8 +864,9 @@ def test_mtmd_media_metadata(mtmd, kind):
     opt = mtmd.mtmd_helper_init_opt_default()
     opt.video_params.decoder = ctypes.pointer(decoder)
     stream = io.BytesIO()
-    if kind == "image":
-        Image.new("RGB", (13, 7)).save(stream, format="PNG")
+    if kind in ("JPEG", "PNG", "GIF", "BMP"):
+        Image.new("RGB", (13, 7), "red").save(stream, format=kind)
+        kind = "image"
     elif kind == "audio":
         with wave.open(stream, "wb") as wav:
             wav.setparams((1, 2, 16000, 8000, "NONE", "not compressed"))
@@ -874,6 +883,21 @@ def test_mtmd_media_metadata(mtmd, kind):
                 "video": (3, 16, 8, 0, 2, 4), "unknown": (0, 0, 0, 0, -1, -1)}[kind]
     assert tuple(getattr(meta, field) for field, _ in meta._fields_) == expected
     assert events == {"image": [], "audio": [], "video": ["open", "close"], "unknown": ["open"]}[kind]
+    if kind == "image":
+        # Still images decode without a projector or a call to the video decoder.
+        result = mtmd.mtmd_helper_bitmap_init_from_buf(None, buffer, len(buffer), False, opt)
+        try:
+            assert result.bitmap and not result.video_ctx and not events
+            assert mtmd.mtmd_bitmap_get_n_bytes(result.bitmap) == 13 * 7 * 3
+            assert mtmd.mtmd_bitmap_get_data(result.bitmap)[0] > 240
+        finally:
+            if result.bitmap:
+                mtmd.mtmd_bitmap_free(result.bitmap)
+    if kind == "video":
+        opt.video_params.no_pixel_aspect = True
+        assert query(buffer, len(buffer), opt, ctypes.byref(meta)) == 0
+        assert (meta.width, meta.height) == (12, 6)
+        assert events == ["open", "close"] * 2
 
 
 @pytest.mark.parametrize("rate_in,rate_out", [(16000, 16000), (48000, 16000), (16000, 24000), (44100, 16000)])
@@ -1057,10 +1081,12 @@ def test_mtmd_tokenize_video_policy_and_cleanup(make_handler, mtmd, monkeypatch,
     monkeypatch.setattr(handler, "_init_mtmd_context", Mock())
     monkeypatch.setattr(handler, "mtmd_ctx", 1)
     monkeypatch.setattr(handler, "is_support_video", True)
+    handler.media_marker = "<marker>"
     seen, freed = [], []
 
     def load(ctx, buf, size, placeholder, options):
-        seen.append(options.video_params.no_soundtrack)
+        seen.append((options.video_params.no_soundtrack, options.video_params.no_pixel_aspect,
+                     options.audio_resample_sinc))
         return SimpleNamespace(bitmap=2, video_ctx=3)
 
     monkeypatch.setattr(mtmd, "mtmd_helper_bitmap_init_from_buf", load)
@@ -1075,7 +1101,7 @@ def test_mtmd_tokenize_video_policy_and_cleanup(make_handler, mtmd, monkeypatch,
 
     def request(**kwargs):
         if use_parts:
-            return handler.tokenize_parts(object(), ["clip", b"video"], **kwargs)
+            return handler.tokenize_parts(object(), ["literal <marker><marker>", b"video"], **kwargs)
         return handler.tokenize(object(), "clip<marker>", [b"video"], **kwargs)
 
     for policy in ({}, {"video_no_soundtrack": False}):
@@ -1083,22 +1109,34 @@ def test_mtmd_tokenize_video_policy_and_cleanup(make_handler, mtmd, monkeypatch,
             pass
         assert freed == [2, 3]
         freed.clear()
+    if not use_parts:
+        with pytest.raises(ValueError, match="media marker mismatch"), handler.tokenize(object(), "clip<marker>"):
+            pass
+        assert freed == [4]
+        freed.clear()
     tokenize.assert_not_called()
 
-    for policy, expected in (({}, True), ({"video_no_soundtrack": False}, False), ({}, True)):
+    overrides = dict(video_no_soundtrack=False, video_no_pixel_aspect=True, audio_resample_sinc=True)
+    for name in overrides:
+        with pytest.raises(TypeError, match=name), request(**{name: 1}):
+            pass
+    for policy, expected in (({}, (True, False, False)), (overrides, (False, True, True)), ({}, (True, False, False))):
         with request(allow_video=True, **policy) as chunks:
-            assert chunks.n_tokens == 5 and seen[-1] is expected and not freed
+            assert chunks.n_tokens == 5 and seen[-1] == expected and not freed
         assert freed == [4, 2, 3]
         freed.clear()
 
-    tokenize.return_value = 1
-    with pytest.raises(ValueError, match="tokenization failed"), request(allow_video=True):
-        pass
-    assert freed == [4, 2, 3]
-    freed.clear()
+    for status, hint in ((1, "input part" if use_parts else "marker count mismatch"),
+                         (2, "Media preprocessing failed"), (99, "code 99")):
+        tokenize.return_value = status
+        with pytest.raises(ValueError, match=hint), request(allow_video=True, **overrides):
+            pass
+        assert freed == [4, 2, 3]
+        freed.clear()
     monkeypatch.setattr(handler, "is_support_video", False)
     with pytest.raises(ValueError, match="does not support video"), request(allow_video=True):
         pass
+    assert seen[-1] == (True, False, False)
     assert freed == [2, 3]
 
 
@@ -1513,13 +1551,16 @@ def test_media_chunk_identity_uses_content_and_subchunk_not_url(chunk_ledger):
 
 
 @pytest.mark.parametrize("field, value", [("fps_target", 0.5), ("timestamp_interval_ms", 1000),
-                                         ("no_soundtrack", True), ("decoder", "custom-decoder")])
-def test_media_chunk_identity_includes_video_sampling(chunk_ledger, field, value):
+                                         ("no_soundtrack", True), ("no_pixel_aspect", True),
+                                         ("audio_resample_sinc", True), ("decoder", "custom-decoder")])
+def test_media_chunk_identity_includes_preprocessing(chunk_ledger, field, value):
     handler, ledger = chunk_ledger
     media = [{"type": "video", "video": "same.mp4"}]
     first = ledger([(1, b"video+0")], media)
     if field == "decoder":
         handler._video_decoder_cache_key = value
+    elif field == "audio_resample_sinc":
+        handler._mtmd_helper_init_opt.audio_resample_sinc = value
     else:
         setattr(handler._mtmd_helper_init_opt.video_params, field, value)
     changed = ledger([(1, b"video+0")], media)
@@ -2123,7 +2164,7 @@ def test_tts_retries_initialization_then_rejects_rebinding(audio_pipeline, failu
         backend.mtmd_helper_get_capabilities.side_effect = [RuntimeError("capability query"), cap]
     if failure == "helper":
         backend.mtmd_helper_gen_audio_init.side_effect = [None, 456]
-    with pytest.raises((ValueError, RuntimeError), match="Failed to load mtmd|capability query|initialize TTS helper"):
+    with pytest.raises((ValueError, RuntimeError), match="Failed to load mtmd.*native logs|capability query|initialize TTS helper"):
         generator.create_speech(llama=other, text="hello")
     assert generator._bound_model is generator.mtmd_ctx is generator._audio_ctx is None
     assert [call.args[0] for call in backend.mtmd_free.call_args_list] == ([] if failure == "projector" else [111])

@@ -921,7 +921,7 @@ def mtmd_tokenize(
     return values:
       0 on success
       1 on number of bitmaps not matching the number of markers
-      2 on media preprocessing error
+      2 on preprocessing errors or native exceptions, including marker mismatches in some builds
     """
     ...
 
@@ -964,6 +964,7 @@ def mtmd_tokenize_from_parts(
 
     note: per-part add_special will be ignored.
     return 1 if a part has both text and bitmap set (or neither)
+    return 2 on media preprocessing failure
     """
     ...
 
@@ -1369,6 +1370,7 @@ def mtmd_audio_stream_get_n_rows_flushed(stream: mtmd_audio_stream_p) -> int:
 #     MTMD_GEN_AUDIO_TYPE_KOKORO,
 #     MTMD_GEN_AUDIO_TYPE_TINY_VOCA,
 #     MTMD_GEN_AUDIO_TYPE_VOXCPM2,
+#     MTMD_GEN_AUDIO_TYPE_REVERB,
 # };
 class mtmd_gen_audio_type(enum.IntEnum):
     """Generated audio pipeline type."""
@@ -1387,6 +1389,7 @@ class mtmd_gen_audio_type(enum.IntEnum):
     MTMD_GEN_AUDIO_TYPE_KOKORO    = 12
     MTMD_GEN_AUDIO_TYPE_TINY_VOCA = 13
     MTMD_GEN_AUDIO_TYPE_VOXCPM2   = 14
+    MTMD_GEN_AUDIO_TYPE_REVERB    = 15
 
 # struct mtmd_gen_audio_info {
 #     enum mtmd_gen_audio_type type;
@@ -1488,6 +1491,9 @@ class mtmd_gen_process_type(enum.IntEnum):
 
 #     // for MTMD_GEN_PROCESS_TYPE_GEN_WAV
 #     // pass either codes (discrete) or feats (continuous), depending on the pipeline
+#     // Reverb GEN_CODE maps 8 codes per frame (1024 = mask) to backbone rows,
+#     // or hidden states in feats to 8 * 1025 logits per row.
+#     // Reverb GEN_WAV accepts up to 96 frames of codes per call.
 #     int32_t * codes;
 #     size_t    n_codes;
 #     const float * feats;
@@ -1735,11 +1741,14 @@ mtmd_helper_video_p_ctypes = c_void_p
 #     float    fps;
 #     int32_t  n_frames; // -1 if unknown
 #     float    duration; // in seconds, -1 if unknown
+#     uint32_t stored_width;  // rotation applied, pixel aspect ratio not applied; 0 if unknown
+#     uint32_t stored_height;
 # };
 class mtmd_helper_video_stream_info(Structure):
     _fields_ = [
         ("width", c_uint32), ("height", c_uint32), ("fps", c_float),
         ("n_frames", c_int32), ("duration", c_float),
+        ("stored_width", c_uint32), ("stored_height", c_uint32),
     ]
 
 
@@ -1787,6 +1796,7 @@ class mtmd_helper_video_decoder(Structure):
 #     int64_t timestamp_interval_ms; // interval for adding timestamp as text chunk (example: "[10m50.5s]"); <= 0 means no timestamp, defaulted to 5000ms
 #     bool no_soundtrack; // suppress video audio for models that support it
 #     const struct mtmd_helper_video_decoder * decoder; // NULL selects built-in ffmpeg
+#     bool no_pixel_aspect; // use stored dimensions without pixel aspect ratio correction
 #     // TODO @ngxson : allow "placeholder" bitmap output for counting tokens
 # };
 class mtmd_helper_video_init_params(Structure):
@@ -1796,6 +1806,7 @@ class mtmd_helper_video_init_params(Structure):
         ("timestamp_interval_ms", c_int64),
         ("no_soundtrack", c_bool),
         ("decoder", POINTER(mtmd_helper_video_decoder)),
+        ("no_pixel_aspect", c_bool),
     ]
 mtmd_helper_video_init_params_p_ctypes = POINTER(mtmd_helper_video_init_params)
 
@@ -1813,10 +1824,12 @@ def mtmd_helper_video_init_params_default() -> mtmd_helper_video_init_params:
 
 # struct mtmd_helper_init_opt {
 #     struct mtmd_helper_video_init_params video_params;
+#     bool audio_resample_sinc; // use windowed sinc resampling instead of the default linear resampler
 # };
 class mtmd_helper_init_opt(Structure):
     _fields_ = [
         ("video_params", mtmd_helper_video_init_params),
+        ("audio_resample_sinc", c_bool),
     ]
 mtmd_helper_init_opt_p_ctypes = POINTER(mtmd_helper_init_opt)
 
@@ -1901,7 +1914,7 @@ def mtmd_helper_bitmap_init_from_file(
 
 # // helper function to construct a mtmd_bitmap from a buffer containing a file
 # // supported formats:
-# //     image: formats supported by stb_image: jpg, png, bmp, gif, etc.
+# //     image: jpg, png, gif, bmp, tga, pnm (decoded by Wuffs)
 # //            webp uses built-in ffmpeg, or opt.video_params.decoder if ffmpeg is not built in
 # //     audio: formats supported by miniaudio: wav, mp3, flac
 # // note:
@@ -1936,13 +1949,14 @@ def mtmd_helper_bitmap_init_from_buf(
     """
     helper function to construct a mtmd_bitmap from a buffer containing a file
     supported formats:
-        image: formats supported by stb_image: jpg, png, bmp, gif, etc.
+        image: JPEG, PNG, GIF, BMP, TGA and binary PPM/PGM via Wuffs
+        WebP: a single frame via FFmpeg, or a custom decoder without built-in video support
         audio: formats supported by miniaudio: wav, mp3, flac
     note:
-        - for now, video input is only supported via C++ helper functions
+        - video input returns a lazy bitmap and a video context
         - audio files will be auto-detected based on magic bytes
-        - output bitmap will have SHA-256 hash as the ID
-    returns nullptr on failure
+        - non-placeholder IDs use SHA-256, with a -sinc suffix for sinc-resampled audio
+    On failure the returned wrapper has a null bitmap.
     """
     ...
 

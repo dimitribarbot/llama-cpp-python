@@ -411,6 +411,7 @@ LLAMA_TOKEN_ATTR_SINGLE_WORD = 1 << 9
 #     LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
 #     LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
 #     LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+#     LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
 #
 #     LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
 # };
@@ -458,6 +459,7 @@ class llama_ftype(enum.IntEnum):
     LLAMA_FTYPE_MOSTLY_Q1_0 = 40
     LLAMA_FTYPE_MOSTLY_Q2_0 = 41
     LLAMA_FTYPE_MOSTLY_F8_E4M3 = 42
+    LLAMA_FTYPE_MOSTLY_PTQ1_0 = 143
     LLAMA_FTYPE_GUESSED = 1024
 
 # // Get the model file type (quantization) as a string, e.g. "Q8_0" or "Q4_K - Medium"
@@ -902,7 +904,7 @@ class llama_model_params(ctypes.Structure):
         check_tensors (bool): validate model tensor data
         use_extra_bufts (bool): use extra buffer types (used for weight repacking)
         no_host (bool): bypass host buffer allowing extra buffers to be used
-        no_alloc (bool): only load metadata and simulate memory allocations
+        no_alloc (bool): simulate allocations with LLAMA_LOAD_MODE_NONE
         load_mtp (bool): whether to load MTP layers"""
 
     if TYPE_CHECKING:
@@ -943,6 +945,18 @@ class llama_model_params(ctypes.Structure):
         ("no_alloc", ctypes.c_bool),
         ("load_mtp", ctypes.c_bool),
     ]
+
+    @classmethod
+    def from_param(cls, value):
+        """Keep by-value model loads safe without changing the caller's parameters."""
+        params = type(cls).from_param(cls, value)
+        if params.no_alloc and params.load_mode != llama_load_mode.LLAMA_LOAD_MODE_NONE:
+            # Retain pointer and callback owners while the native loader uses the copy.
+            safe = cls.from_buffer_copy(params)
+            safe._owner = params
+            safe.load_mode = llama_load_mode.LLAMA_LOAD_MODE_NONE
+            return safe
+        return params
 
 llama_model_params_p = ctypes.POINTER(llama_model_params)
 
@@ -1890,6 +1904,14 @@ def llama_model_n_layer(model: llama_model_p, /) -> int:
 @ctypes_function("llama_model_n_layer_nextn", [llama_model_p_ctypes], ctypes.c_int32)
 def llama_model_n_layer_nextn(model: llama_model_p, /) -> int:
     ...
+
+
+# LLAMA_API int32_t llama_model_n_layer_swa(const struct llama_model * model);
+@ctypes_function("llama_model_n_layer_swa", [llama_model_p_ctypes], ctypes.c_int32)
+def llama_model_n_layer_swa(model: llama_model_p, /) -> int:
+    """Return the number of layers using sliding-window attention."""
+    ...
+
 
 # LLAMA_API int32_t llama_model_n_head     (const struct llama_model * model);
 @ctypes_function("llama_model_n_head", [llama_model_p_ctypes], ctypes.c_int32)
@@ -5943,6 +5965,41 @@ def llama_model_get_device(
     """
     ...
 
+# struct llama_test_moe_cache_borrow_info {
+#     int32_t  n_layers;
+#     uint32_t n_tokens;
+#     int64_t  n_fill;
+# };
+class llama_test_moe_cache_borrow_info(ctypes.Structure):
+    """MoE layers held in a device's compute buffer, microbatch token limit and fill count."""
+
+    _fields_ = [
+        ("n_layers", ctypes.c_int32),
+        ("n_tokens", ctypes.c_uint32),
+        ("n_fill", ctypes.c_int64),
+    ]
+
+
+# LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(
+#     const struct llama_context * ctx, ggml_backend_dev_t dev);
+@ctypes_function_llama_ext(
+    [
+        "llama_test_get_moe_cache_borrow_info",
+        "?llama_test_get_moe_cache_borrow_info@@YA?AUllama_test_moe_cache_borrow_info@@PEBUllama_context@@PEAUggml_backend_device@@@Z",
+        "__Z36llama_test_get_moe_cache_borrow_infoPK13llama_contextP19ggml_backend_device",
+        "_Z36llama_test_get_moe_cache_borrow_infoPK13llama_contextP19ggml_backend_device",
+    ],
+    [llama_context_p_ctypes, ctypes.c_void_p],
+    llama_test_moe_cache_borrow_info,
+    required=False,
+)
+def llama_test_get_moe_cache_borrow_info(
+    ctx: llama_context_p, dev: ctypes.c_void_p, /
+) -> llama_test_moe_cache_borrow_info:
+    """Return diagnostic counters by value. A context without an MoE cache returns zeros."""
+    ...
+
+
 # LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 @ctypes_function_llama_ext(
     [
@@ -6026,6 +6083,23 @@ def llama_get_embeddings_pool_span(ctx: llama_context_p, span: int, /) -> Ctypes
     Copy n_embd_out floats for a pooled embedding or one float for a decision
     option score before evaluating another batch on this context.
     """
+    ...
+
+
+# LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
+@ctypes_function_llama_ext(
+    [
+        "llama_n_spans_max",
+        "?llama_n_spans_max@@YAIPEBUllama_context@@@Z",
+        "__Z17llama_n_spans_maxPK13llama_context",
+        "_Z17llama_n_spans_maxPK13llama_context",
+    ],
+    [llama_context_p_ctypes],
+    ctypes.c_uint32,
+    required=False,
+)
+def llama_n_spans_max(ctx: llama_context_p, /) -> int:
+    """Return the maximum number of spans accepted in one microbatch."""
     ...
 
 

@@ -268,7 +268,7 @@ class Llama:
             check_tensors: validate model tensor data
             use_extra_bufts: use extra buffer types (used for weight repacking)
             no_host: bypass host buffer allowing extra buffers to be used
-            no_alloc: only load metadata and simulate memory allocations
+            no_alloc: Load metadata and simulate allocations using LLAMA_LOAD_MODE_NONE.
             load_mtp: whether to load MTP layers
             seed: RNG seed, -1 for random
             n_ctx: Total native text context capacity, 0 = from model. With
@@ -463,7 +463,8 @@ class Llama:
             self.model_params.devices = self._c_rpc_devices
         self.model_params.n_gpu_layers = self._parse_n_gpu_layers(n_gpu_layers)
         self.model_params.split_mode = split_mode
-        self.model_params.load_mode = load_mode
+        # Match common/fit.cpp. AUTO can select mmap, which requires allocated tensors.
+        self.model_params.load_mode = llama_cpp_lib.llama_load_mode.LLAMA_LOAD_MODE_NONE if no_alloc else load_mode
         self.model_params.lazy_mode = lazy_mode
         self.model_params.main_gpu = main_gpu
         self.tensor_split = tensor_split
@@ -2110,13 +2111,39 @@ class Llama:
         reasoning_start_in_prompt: bool = False,
         reasoning_start_max_tokens: Optional[int] = 32,
     ) -> Generator[int, Optional[Sequence[int]], None]:
-        """Create a generator of tokens from a prompt.
+        """Yield one token ID at a time from a tokenized prompt.
+
+        The caller must limit the output length and check for end-of-generation
+        (EOG) tokens. Use create_completion() for automatic EOG handling and a
+        max_tokens limit. Decode the collected IDs together because a UTF-8
+        character can span multiple tokens.
 
         Examples:
-            >>> llama = Llama("models/ggml-7b.bin")
-            >>> tokens = llama.tokenize(b"Hello, world!")
-            >>> for token in llama.generate(tokens, top_k=40, top_p=0.95, temp=1.0, repeat_penalty=1.0):
-            ...     print(llama.detokenize([token]))
+            With a text-generation model already loaded as `llm` for inference:
+
+            >>> from contextlib import closing
+            >>> from itertools import islice
+            >>> from llama_cpp import llama_model_get_vocab, llama_vocab_is_eog
+            >>> vocab = llama_model_get_vocab(llm.model)
+            >>> prompt = llm.tokenize(b"def fibonacci(n):")
+            >>> stream = llm.generate(
+            ...     tokens=prompt,
+            ...     temp=0.2,
+            ...     top_k=40,
+            ...     top_p=0.95,
+            ...     min_p=0.05,
+            ...     repeat_penalty=1.05,
+            ...     penalty_last_n=64,
+            ...     seed=42,
+            ...     reset=True,
+            ... )
+            >>> output = []
+            >>> with closing(stream):
+            ...     for token in islice(stream, 64):
+            ...         if llama_vocab_is_eog(vocab, token):
+            ...             break
+            ...         output.append(token)
+            >>> print(llm.detokenize(output).decode("utf-8", errors="replace"))
 
         Args:
             tokens: The prompt tokens to evaluate.
@@ -2147,7 +2174,8 @@ class Llama:
             adaptive_target: Adaptive-p target probability (0.0 to 1.0, negative = disabled).
             adaptive_decay: Adaptive-p decay rate (0.0 to 0.99).
             use_infill: Activate specialized fill-in-the-middle sampler.
-            ignore_eos: If True, ignore the End-of-Sequence token.
+            ignore_eos: Controls the EOG check in create_completion(). When calling
+                generate() directly, handle EOG tokens yourself regardless of this flag.
             logit_bias: Dictionary mapping token IDs to their bias values.
             logits_processor: List of custom Python callbacks to modify logits in-place.
             stopping_criteria: List of custom callbacks to halt generation dynamically.
@@ -4963,6 +4991,10 @@ prompt: The prompt to generate text from.
         """
         return self._ctx.n_ctx_seq()
 
+    def n_spans_max(self) -> int:
+        """Return the maximum number of pooling or decision spans per microbatch."""
+        return self._ctx.n_spans_max()
+
     def n_ctx_train(self) -> int:
         """Return the training context window size."""
         return self._model.n_ctx_train()
@@ -4980,27 +5012,31 @@ prompt: The prompt to generate text from.
         return self._model.n_embd_out()
 
     def n_layer(self) -> int:
-        """Return the n_layer value."""
+        """Return the number of model layers excluding NextN prediction layers."""
         return self._model.n_layer()
 
     def n_layer_nextn(self) -> int:
-        """Return the n_layer_nextn value."""
+        """Return the number of NextN prediction layers declared by the model."""
         return self._model.n_layer_nextn()
 
+    def n_layer_swa(self) -> int:
+        """Return the number of layers using sliding-window attention."""
+        return self._model.n_layer_swa()
+
     def n_head(self) -> int:
-        """Return the head size."""
+        """Return the number of attention heads in the first layer."""
         return self._model.n_head()
 
     def n_head_kv(self) -> int:
-        """Return the head_kv size."""
+        """Return the number of key/value heads in the first layer."""
         return self._model.n_head_kv()
 
     def n_swa(self) -> int:
-        """Return the swa size."""
+        """Return the sliding-window size in tokens."""
         return self._model.n_swa()
 
     def n_params(self) -> int:
-        """Returns the total number of parameters in the model"""
+        """Return the total number of model parameters."""
         return self._model.n_params()
 
     def n_vocab(self) -> int:
@@ -5039,8 +5075,8 @@ prompt: The prompt to generate text from.
         """Return the mask token."""
         return self._model.token_mask()
 
-    def pooling_type(self) -> str:
-        """Return the pooling type."""
+    def pooling_type(self) -> int:
+        """Return the context's resolved LLAMA_POOLING_TYPE_* value."""
         return self._ctx.pooling_type()
 
     @staticmethod
