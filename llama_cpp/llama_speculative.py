@@ -6,6 +6,7 @@ import os
 import sys
 import time
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, DefaultDict, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
@@ -1537,6 +1538,13 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
             self.draft_model = target_model
 
         try:
+            # Hyper-connection models can carry wider MTP states than output embeddings.
+            self.n_embd = self.draft_model.n_embd_nextn()
+            target_width = self.target_model.n_embd_nextn()
+            if self.n_embd != target_width:
+                raise ValueError(
+                    f"MTP draft and target NextN state widths differ: {self.n_embd} != {target_width}"
+                )
             self._suppressed_tokens = tuple(self.draft_model.suppress_tokens())
             draft_ctx_params = self._build_draft_context_params(
                 context_params, target_context
@@ -1558,13 +1566,6 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
                 params=draft_ctx_params,
                 verbose=verbose,
             )
-            self.n_embd = self.draft_model.n_embd_out()
-            target_n_embd_out = self.target_model.n_embd_out()
-            if self.n_embd != target_n_embd_out:
-                raise ValueError(
-                    "MTP draft output width does not match target NextN output width: "
-                    f"{self.n_embd} != {target_n_embd_out}"
-                )
             self.n_vocab = self.draft_model.n_vocab()
             self.n_mtp_layers = max(1, self.draft_model.n_layer_nextn())
             other_addr = ctypes.cast(
@@ -2051,7 +2052,7 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
         if n_rows == 0:
             return
         if target_h.shape != (n_rows, self.n_embd):
-            raise ValueError("MTP target hidden rows do not match positions or output width")
+            raise ValueError("MTP target hidden rows do not match positions or NextN state width")
         if (embeddings is None and len(tokens) != n_rows) or (
             embeddings is not None and len(embeddings) != n_rows
         ):
@@ -2257,7 +2258,7 @@ class LlamaMTPDecoding(_LlamaModelDraftEngine):
 class LlamaDFlashDecoding(_LlamaModelDraftEngine):
     """Python orchestration for llama.cpp's DFlash and DSpark draft graphs.
 
-    Both algorithms extract configured target-layer inputs and pass them to a
+    Both algorithms pass the draft's selected layer or attention inputs to a
     fused encoder/KV-injection decode before generating a draft block. DSpark
     reuses the same graph and cache path but reads its Markov/confidence outputs
     differently.
@@ -2334,6 +2335,10 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                 raise ValueError("DFlash draft model has no mask token")
 
             metadata = self.draft_model.metadata()
+            # Older sidecars capture layer inputs and need no optional attention API.
+            self.target_feature_tap = metadata.get("dflash.target_feature_tap", "layer_input")
+            if self.target_feature_tap not in ("layer_input", "attn_input"):
+                raise ValueError(f"Unknown dflash.target_feature_tap: {self.target_feature_tap!r}")
             self.has_markov_context = self.is_dspark and self._metadata_bool(
                 metadata, "dflash.has_markov_context", False
             )
@@ -2428,12 +2433,11 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
                 (0, self.n_embd_enc), dtype=np.float32
             )
             self.reset_checkpoint_stats()
+            if self.verbose:
+                self._print_runtime_configuration()
         except BaseException:
             self.close()
             raise
-
-        if self.verbose:
-            self._print_runtime_configuration()
 
     @staticmethod
     def _resolve_variant(requested: SpeculativeType, variant: int) -> SpeculativeType:
@@ -2469,8 +2473,15 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
         if not self.is_dflash2 and not self.is_lilicorr:
             self._enable_backend_sampling(internals)
 
+        # The target context is borrowed. Undo each successful change even if setup fails.
+        self._target_taps = ExitStack()
+        if self.target_feature_tap == "attn_input":
+            if not self.target_context.set_embeddings_layer_inp_attn(True):
+                raise ValueError("DFlash draft requires attn_input, but the target model does not expose it")
+            self._target_taps.callback(self.target_context.set_embeddings_layer_inp_attn, False)
         for layer_id in self.target_layer_ids:
             self.target_context.set_embeddings_layer_inp(layer_id, True)
+            self._target_taps.callback(self.target_context.set_embeddings_layer_inp, layer_id, False)
         self.draft_context.set_embeddings_nextn(
             True, masked=not (self.is_dflash2 or self.is_lilicorr or self.has_markov_context)
         )
@@ -2574,6 +2585,7 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
             f"lilicorr_top_k={self.lilicorr_top_k}, "
             f"mrope={self.is_mrope}, "
             f"target_layers={self.target_layer_ids}, "
+            f"target_feature_tap={self.target_feature_tap}, "
             f"feature_width={self.n_embd_enc}, "
             f"target_features={'device' if self._use_dev_features else 'host'}",
             file=sys.stderr,
@@ -3167,6 +3179,12 @@ class LlamaDFlashDecoding(_LlamaModelDraftEngine):
             except Exception as exc:
                 errors.append(exc)
             self._use_dev_features = False
+
+        if getattr(self, "_target_taps", None) is not None:
+            try:
+                self._target_taps.close()
+            except Exception as exc:
+                errors.append(exc)
 
         if errors:
             raise errors[0]

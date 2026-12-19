@@ -2,7 +2,7 @@
 title: MTMD ctypes Bindings
 module_name: llama_cpp.mtmd_cpp
 source_file: llama_cpp/mtmd_cpp.py
-last_updated: 2026-12-13
+last_updated: 2026-12-19
 version_target: "latest"
 ---
 
@@ -100,6 +100,10 @@ Pass `options` to `mtmd_helper_bitmap_init_from_file` or
 All three flags default to `False`. The sinc filter applies to standalone
 audio. Video decoders supply their own soundtrack samples at the requested rate.
 
+Read `mtmd_get_video_config(ctx, width, height, n_frames, fps).tmpl` as an
+`mtmd_video_template` value. For `MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER`, MTMD
+wraps the whole video once and timestamps each frame pair using its first frame.
+
 Video options accept a `mtmd_helper_video_decoder` callback table. See the
 [custom decoder contract and runnable example](LlamaMultimodal.md#custom-video-decoders).
 The native `video` capability reports built-in decoding only; it does not count
@@ -157,10 +161,13 @@ VoxCPM2's `GEN_CODE` stage uses the flow/guidance fields and consumes backbone
 hidden rows plus input embeddings for audio rows.
 YuE2 is also supported by the high-level generator; see
 [song synthesis](../examples/audio/audio-tts.md#yue2).
-MiniMax-Music3 and Fish S2 enums are bound, but those pipelines are not yet
-enabled by `create_speech`.
 
-For Hibiki, `mtmd_gen_audio_get_info(ctx).type` reports `MTMD_GEN_AUDIO_TYPE_MOSHI`.
+Read `mtmd_gen_audio_get_info(ctx).type` to identify the pipeline.
+`mtmd_gen_audio_type.MTMD_GEN_AUDIO_TYPE_REVERB` (15)
+identifies Reverb. The bindings recognize Reverb, MiniMax-Music3 and Fish S2.
+These pipelines are outside the [models supported by `create_speech()`](../examples/audio/audio-tts.md).
+
+For Hibiki, the reported type is `MTMD_GEN_AUDIO_TYPE_MOSHI`.
 Read `mtmd_helper_get_capabilities(model, ctx).audio_duplex` to detect simultaneous
 audio input and output. This realtime pipeline uses the low-level audio API.
 Use matching native libraries: the duplex field changes the capability struct

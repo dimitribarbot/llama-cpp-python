@@ -1215,6 +1215,29 @@ class llama_model_imatrix_data(ctypes.Structure):
 llama_model_imatrix_data_p = ctypes.POINTER(llama_model_imatrix_data)
 
 
+# struct llama_model_probe_data {
+#     const char *   name;
+#     enum ggml_type type;
+#     double         dkl;
+# };
+class llama_model_probe_data(ctypes.Structure):
+    """Measured delta-KL for one tensor and candidate quantization type."""
+
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("type", ctypes.c_int),
+        ("dkl", ctypes.c_double),
+    ]
+
+    if TYPE_CHECKING:
+        name: Optional[bytes]
+        type: int
+        dkl: float
+
+
+llama_model_probe_data_p = ctypes.POINTER(llama_model_probe_data)
+
+
 # // model quantization parameters
 # typedef struct llama_model_quantize_params {
 #     int32_t nthread;                                            // number of threads to use for quantizing, if <=0 will use std::thread::hardware_concurrency()
@@ -1241,6 +1264,7 @@ llama_model_imatrix_data_p = ctypes.POINTER(llama_model_imatrix_data)
 #     const enum ggml_type * target_exclude;
 #     ggml_abort_callback abort_callback;
 #     void * abort_callback_data;
+#     const struct llama_model_probe_data * dkl_probes;
 # } llama_model_quantize_params;
 class llama_model_quantize_params(ctypes.Structure):
     """Parameters for llama_model_quantize
@@ -1270,6 +1294,8 @@ class llama_model_quantize_params(ctypes.Structure):
         target_exclude: GGML types excluded from target selection.
         abort_callback: Return true to stop quantization.
         abort_callback_data: User data passed to abort_callback.
+        dkl_probes: Optional delta-KL measurements for target size or bits per weight.
+            End the array with a null name and keep it alive until quantization finishes.
     """
 
     if TYPE_CHECKING:
@@ -1297,6 +1323,7 @@ class llama_model_quantize_params(ctypes.Structure):
         target_exclude: ctypes.POINTER(ctypes.c_int) # type: ignore
         abort_callback: ggml_abort_callback
         abort_callback_data: ctypes.c_void_p
+        dkl_probes: llama_model_probe_data_p  # type: ignore
 
     _fields_ = [
         ("nthread", ctypes.c_int32),
@@ -1323,6 +1350,7 @@ class llama_model_quantize_params(ctypes.Structure):
         ("target_exclude", ctypes.POINTER(ctypes.c_int)),
         ("abort_callback", ggml_abort_callback),
         ("abort_callback_data", ctypes.c_void_p),
+        ("dkl_probes", llama_model_probe_data_p),
     ]
 
 
@@ -1891,6 +1919,13 @@ def llama_model_n_embd_inp(model: llama_model_p, /) -> int:
 # LLAMA_API int32_t llama_model_n_embd_out (const struct llama_model * model);
 @ctypes_function("llama_model_n_embd_out", [llama_model_p_ctypes], ctypes.c_int32)
 def llama_model_n_embd_out(model: llama_model_p, /) -> int:
+    ...
+
+
+# LLAMA_API int32_t llama_model_n_embd_nextn(const struct llama_model * model);
+@ctypes_function("llama_model_n_embd_nextn", [llama_model_p_ctypes], ctypes.c_int32)
+def llama_model_n_embd_nextn(model: llama_model_p, /) -> int:
+    """Return the number of floats in each NextN/MTP hidden state row."""
     ...
 
 
@@ -3344,7 +3379,7 @@ def llama_batch_ext_set_embd_token(batch: llama_batch_ext_p, idx: int, embd: lla
 def llama_batch_ext_set_embd_state(batch: llama_batch_ext_p, idx: int, embd: llama_embd, /) -> bool:
     """Set hidden state; return False for unsupported contexts or invalid input.
 
-    Currently MTP contexts accept states with the model's output embedding width.
+    MTP contexts expect llama_model_n_embd_nextn() floats per state.
     """
     ...
 
@@ -3706,7 +3741,7 @@ def llama_get_embeddings_nextn(
     """Return the contiguous NextN embedding output from the last evaluation.
 
     Enable it with llama_set_embeddings_nextn() before evaluation. Rows have
-    llama_model_n_embd_out() floats. The context owns the buffer; copy values
+    llama_model_n_embd_nextn() floats. The context owns the buffer; copy values
     before another evaluation or before freeing the context.
     """
     ...
@@ -3727,7 +3762,7 @@ def llama_get_embeddings_nextn_ith(
 
     With masked output, i follows llama_get_embeddings_ith() indexing.
     With unmasked output, i is a nonnegative input-token row index.
-    Read llama_model_n_embd_out() floats and copy them before reevaluation.
+    Read llama_model_n_embd_nextn() floats and copy them before reevaluation.
     """
     ...
 
@@ -3826,7 +3861,7 @@ def llama_get_ctx_other(
 
 
 # // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
-# // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
+# // [n_embd_nextn, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
 # // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
 # // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
 # LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
@@ -3848,7 +3883,7 @@ def llama_set_embeddings_nextn_dev(ctx: llama_context_p, value: bool) -> bool:
     ctypes.c_bool,
 )
 def llama_get_embeddings_nextn_rows(ctx: llama_context_p, row0: int, n_rows: int, out: ctypes.POINTER(ctypes.c_float)) -> bool:
-    """Copy original-batch NextN device rows to caller-owned float32 storage."""
+    """Copy n_rows * llama_model_n_embd_nextn() floats to caller-owned storage."""
     ...
 
 
@@ -3859,7 +3894,7 @@ def llama_get_embeddings_nextn_rows(ctx: llama_context_p, row0: int, n_rows: int
     ctypes.c_bool,
 )
 def llama_set_embeddings_nextn_rows(ctx: llama_context_p, row0: int, n_rows: int, data: ctypes.POINTER(ctypes.c_float)) -> bool:
-    """Upload float32 state rows, including the reserved per-sequence pending row."""
+    """Upload n_rows * llama_model_n_embd_nextn() floats, including pending rows."""
     ...
 
 
@@ -5678,6 +5713,40 @@ def llama_arch_supports_save(arch: int) -> bool:
     ...
 
 
+# LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
+@ctypes_function_llama_ext(
+    [
+        "llama_uses_kv_rows",
+        "?llama_uses_kv_rows@@YA_NPEBUllama_context@@@Z",
+        "__Z18llama_uses_kv_rowsPK13llama_context",
+        "_Z18llama_uses_kv_rowsPK13llama_context",
+    ],
+    [llama_context_p_ctypes],
+    ctypes.c_bool,
+    required=False,
+)
+def llama_uses_kv_rows(ctx: llama_context_p, /) -> bool:
+    """Return whether the context uses the fused KV rows path."""
+    ...
+
+
+# LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
+@ctypes_function_llama_ext(
+    [
+        "llama_set_embeddings_layer_inp_attn",
+        "?llama_set_embeddings_layer_inp_attn@@YA_NPEAUllama_context@@_N@Z",
+        "__Z35llama_set_embeddings_layer_inp_attnP13llama_contextb",
+        "_Z35llama_set_embeddings_layer_inp_attnP13llama_contextb",
+    ],
+    [llama_context_p_ctypes, ctypes.c_bool],
+    ctypes.c_bool,
+    required=False,
+)
+def llama_set_embeddings_layer_inp_attn(ctx: llama_context_p, value: bool, /) -> bool:
+    """Select attention inputs for enabled layer taps. Return False if unsupported."""
+    ...
+
+
 # // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 # LLAMA_API struct ggml_cgraph * llama_graph_reserve(
 #         struct llama_context * ctx,
@@ -5861,6 +5930,23 @@ def llama_quant_tensor_allows_quantization(
     ...
 
 
+# LLAMA_API ggml_type llama_quant_get_fallback_type(const ggml_tensor * tensor, ggml_type type);
+@ctypes_function_llama_ext(
+    [
+        "llama_quant_get_fallback_type",
+        "?llama_quant_get_fallback_type@@YA?AW4ggml_type@@PEBUggml_tensor@@W41@@Z",
+        "__Z29llama_quant_get_fallback_typePK11ggml_tensor9ggml_type",
+        "_Z29llama_quant_get_fallback_typePK11ggml_tensor9ggml_type",
+    ],
+    [ggml_tensor_p, ctypes.c_int],
+    ctypes.c_int,
+    required=False,
+)
+def llama_quant_get_fallback_type(tensor: ggml_tensor_p, type: int, /) -> int:  # type: ignore
+    """Return the compatible GGML type used for this tensor during automatic quantization."""
+    ...
+
+
 # LLAMA_API void llama_quant_compute_types(
 #         quantize_state_impl * qs,
 #         llama_ftype ftype,
@@ -5942,6 +6028,23 @@ def llama_model_n_devices(
     """Return the number of device entries assigned to this model."""
     ...
 
+# LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
+@ctypes_function_llama_ext(
+    [
+        "llama_model_lazy_size",
+        "?llama_model_lazy_size@@YA_KPEBUllama_model@@@Z",
+        "__Z21llama_model_lazy_sizePK11llama_model",
+        "_Z21llama_model_lazy_sizePK11llama_model",
+    ],
+    [llama_model_p_ctypes],
+    ctypes.c_size_t,
+    required=False,
+)
+def llama_model_lazy_size(model: llama_model_p, /) -> int:
+    """Return the size in bytes of host tensors read on demand from the mapped file."""
+    ...
+
+
 # LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 @ctypes_function_llama_ext(
     [
@@ -5964,6 +6067,74 @@ def llama_model_get_device(
     index returns NULL (None); ownership of the device is not transferred.
     """
     ...
+
+# LLAMA_API size_t llama_get_memory_available();
+@ctypes_function_llama_ext(
+    [
+        "llama_get_memory_available",
+        "?llama_get_memory_available@@YA_KXZ",
+        "__Z26llama_get_memory_availablev",
+        "_Z26llama_get_memory_availablev",
+    ],
+    [],
+    ctypes.c_size_t,
+    required=False,
+)
+def llama_get_memory_available() -> int:
+    """Return host RAM available without swapping in bytes, or zero if unknown."""
+    ...
+
+
+# LLAMA_API uint32_t llama_model_moe_cache_borrow_n_tokens(const struct llama_model * model, ggml_backend_dev_t dev);
+@ctypes_function_llama_ext(
+    [
+        "llama_model_moe_cache_borrow_n_tokens",
+        "?llama_model_moe_cache_borrow_n_tokens@@YAIPEBUllama_model@@PEAUggml_backend_device@@@Z",
+        "__Z37llama_model_moe_cache_borrow_n_tokensPK11llama_modelP19ggml_backend_device",
+        "_Z37llama_model_moe_cache_borrow_n_tokensPK11llama_modelP19ggml_backend_device",
+    ],
+    [llama_model_p_ctypes, ctypes.c_void_p],
+    ctypes.c_uint32,
+    required=False,
+)
+def llama_model_moe_cache_borrow_n_tokens(model: llama_model_p, dev: ctypes.c_void_p, /) -> int:
+    """Return the microbatch token limit for borrowing this device's compute buffer, or zero."""
+    ...
+
+
+# LLAMA_API size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev);
+@ctypes_function_llama_ext(
+    [
+        "llama_get_moe_cache_borrow_size",
+        "?llama_get_moe_cache_borrow_size@@YA_KPEBUllama_context@@PEAUggml_backend_device@@@Z",
+        "__Z31llama_get_moe_cache_borrow_sizePK13llama_contextP19ggml_backend_device",
+        "_Z31llama_get_moe_cache_borrow_sizePK13llama_contextP19ggml_backend_device",
+    ],
+    [llama_context_p_ctypes, ctypes.c_void_p],
+    ctypes.c_size_t,
+    required=False,
+)
+def llama_get_moe_cache_borrow_size(ctx: llama_context_p, dev: ctypes.c_void_p, /) -> int:
+    """Return bytes of compute storage used for cached experts, or planned bytes with no_alloc."""
+    ...
+
+
+# LLAMA_API bool llama_get_compute_shareable(const struct llama_context * ctx);
+@ctypes_function_llama_ext(
+    [
+        "llama_get_compute_shareable",
+        "?llama_get_compute_shareable@@YA_NPEBUllama_context@@@Z",
+        "__Z27llama_get_compute_shareablePK13llama_context",
+        "_Z27llama_get_compute_shareablePK13llama_context",
+    ],
+    [llama_context_p_ctypes],
+    ctypes.c_bool,
+    required=False,
+)
+def llama_get_compute_shareable(ctx: llama_context_p, /) -> bool:
+    """Return whether this context can share compute buffers with a compatible paired context."""
+    ...
+
 
 # struct llama_test_moe_cache_borrow_info {
 #     int32_t  n_layers;
@@ -5997,6 +6168,23 @@ def llama_test_get_moe_cache_borrow_info(
     ctx: llama_context_p, dev: ctypes.c_void_p, /
 ) -> llama_test_moe_cache_borrow_info:
     """Return diagnostic counters by value. A context without an MoE cache returns zeros."""
+    ...
+
+
+# LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
+@ctypes_function_llama_ext(
+    [
+        "llama_state_seq_compat_id",
+        "?llama_state_seq_compat_id@@YA_KPEBUllama_context@@@Z",
+        "__Z25llama_state_seq_compat_idPK13llama_context",
+        "_Z25llama_state_seq_compat_idPK13llama_context",
+    ],
+    [llama_context_p_ctypes],
+    ctypes.c_uint64,
+    required=False,
+)
+def llama_state_seq_compat_id(ctx: llama_context_p, /) -> int:
+    """Return the sequence layout and RoPE compatibility ID, independent of token history."""
     ...
 
 

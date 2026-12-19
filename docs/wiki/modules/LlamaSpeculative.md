@@ -2,7 +2,7 @@
 title: Llama Speculative Decoding
 module_name: llama_cpp.llama_speculative
 source_file: llama_cpp/llama_speculative.py
-last_updated: 2026-12-13
+last_updated: 2026-12-19
 version_target: "latest"
 ---
 
@@ -303,16 +303,16 @@ does not add this CPU filter; target verification still uses the target list.
 the same `LlamaSpecEngine` lifecycle.
 
 The built-in and external MTP paths have been tested with the Qwen3.5,
-Qwen3.6, and Qwen3.8 model families. External MTP has also been tested with a
+Qwen3.6, and Qwen3.8 model families. External MTP has also been tested with
+[Qwen4-35B-A3B](../../../examples/vision_qwen4/README.md) and with a
 `gemma4` target paired with a compatible `gemma4-assistant` GGUF. Other model
 families may work when their GGUF tensors are compatible, but they have not yet
 been validated.
 
-The engine reads target hidden-state rows, sizes them with the models'
-`n_embd_out`, and advances a dedicated MTP context. Native recurrent snapshots
-are used when the draft context provides enough slots; otherwise the engine
-uses a partial on-device checkpoint. The checkpoint captured and restored while
-drafting is reused for target verification instead of being captured twice.
+The engine reads target hidden-state rows and advances a dedicated MTP
+context. It uses native recurrent snapshots when the draft context provides
+enough slots and a partial on-device checkpoint otherwise. The engine reuses
+the draft checkpoint for target verification.
 Partial hybrid checkpoints restore recurrent state without restoring attention
 KV, so the engine also removes the draft's KV suffix after device restoration.
 Backend sampling avoids copying a full vocabulary-sized logits row to Python
@@ -379,10 +379,11 @@ rows must be consumed before the next target decode.
 from a successful target submission. The existing `process()` hook also accepts
 a decoded legacy `llama_batch`. MTMD passes borrowed embedding rows directly to
 the MTP engine. Embedding rows use the target's `n_embd_inp()`, and the separate
-NextN states use `n_embd_out()`. For non-shared contexts, the first
-row carries the pending state from the preceding batch, and subsequent rows
-carry the preceding target row's state. This handoff continues across text and
-embedding batches.
+NextN states use `n_embd_nextn()` on both host and device. For example,
+Qwen4-35B-A3B has 2,048 floats per output embedding and 8,192 per NextN state.
+For non-shared contexts, the first row carries the pending state from the
+preceding batch. Each subsequent row carries the previous target row's state.
+This handoff continues across text and embedding batches.
 
 Scalar positions are retained. For M-RoPE and IM-RoPE, all four position planes
 are converted from native section-major storage to entry-major coordinates for
@@ -440,7 +441,8 @@ llm = Llama(
 ```
 
 The engine owns a separate external model and draft context. Initialization
-verifies vocabulary type, vocabulary size/token compatibility, and `n_embd_out`.
+verifies vocabulary type, vocabulary size/token compatibility, and matching
+`n_embd_nextn()` widths before creating the draft context.
 Multiple NextN heads are chained only when the model exposes more than one head
 and its memory is not shared with the target. Shared-memory assistants execute
 their layers through their native graph instead.
@@ -620,12 +622,26 @@ resolved draft RoPE type after context creation. Both host and device
 feature injection use `[text, text, text, 0]` for M-RoPE and IM-RoPE,
 and a single position otherwise.
 
-Target layer IDs come from the sidecar GGUF. Values from `0` through
-`target_model.n_layer()` are valid: the inclusive final value denotes the final
-head-input tap required by architectures such as Nemotron DFlash. Target rows
-are submitted in draft-`n_ubatch` chunks, preserving their original target batch
-indices across chunks. The draft graph fuses encoding and KV injection in one
-decode; the feature transfer path determines whether host copies are needed.
+### Target feature selection
+
+The draft GGUF selects the target layers. IDs range from `0` through
+`target_model.n_layer()` inclusive. The last ID selects the input to the
+output head, used by models such as Nemotron DFlash.
+
+The engine reads `dflash.target_feature_tap` automatically
+for both host and device transfer.
+
+| Draft metadata | Features captured from the target |
+| --- | --- |
+| `layer_input` or missing key | Layer inputs, preserving the behavior of older drafts. |
+| `attn_input` | Inputs to the attention block, as requested by some Qwen4 DFlash2 drafts. |
+
+An unknown value or a target that cannot provide the requested attention
+inputs raises `ValueError` during initialization. Use a compatible draft
+and target pair. Switching transfer paths cannot change the required inputs.
+
+The engine submits rows in draft `n_ubatch` chunks, preserving their target
+batch indices. The draft graph combines encoding and KV injection in one decode.
 
 ### Device feature transfer
 

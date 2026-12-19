@@ -82,6 +82,7 @@ def test_native_context_parameter_layouts():
         ("ggml/include/ggml-backend.h", "ggml_backend_meta_split_axis", _ggml.GGMLBackendMetaSplitAxis),
         ("include/llama.h", "llama_ftype", llama_cpp.llama_ftype),
         ("tools/mtmd/mtmd.h", "mtmd_gen_audio_type", mtmd_cpp.mtmd_gen_audio_type),
+        ("tools/mtmd/mtmd.h", "mtmd_video_template", mtmd_cpp.mtmd_video_template),
         ("tools/mtmd/mtmd-helper.h", "mtmd_helper_media_type", mtmd_cpp.mtmd_helper_media_type),
     ):
         body = read_body(header, "enum", name)
@@ -101,6 +102,7 @@ def test_native_context_parameter_layouts():
         )),
         ("include/llama.h", "llama_model_params"),
         ("include/llama.h", "llama_context_params"),
+        ("include/llama.h", "llama_model_probe_data"),
         ("include/llama.h", "llama_model_quantize_params"),
         ("src/llama-ext.h", "llama_test_moe_cache_borrow_info"),
         ("tools/mtmd/mtmd.h", "mtmd_context_params"),
@@ -118,7 +120,7 @@ def test_native_context_parameter_layouts():
         body = read_body(header, "struct", name)
         scalars = {"uint32_t": ctypes.c_uint32, "int32_t": ctypes.c_int32,
                    "int": ctypes.c_int, "int64_t": ctypes.c_int64, "float": ctypes.c_float, "bool": ctypes.c_bool,
-                   "size_t": ctypes.c_size_t, "llama_seq_id": ctypes.c_int32}
+                   "double": ctypes.c_double, "size_t": ctypes.c_size_t, "llama_seq_id": ctypes.c_int32}
         pointers = {"ggml_backend_sched_eval_callback", "ggml_abort_callback", "ggml_backend_buffer_t",
                     "mtmd_progress_callback", "ggml_backend_dev_t", "llama_progress_callback"}
         scalars['struct mtmd_helper_video_init_params'] = mtmd_cpp.mtmd_helper_video_init_params
@@ -264,6 +266,16 @@ def test_model_shards_survive_constructor_settings_roundtrip():
 
 
 def test_model_load_mode_and_context_queries():
+    from llama_cpp import _ggml
+
+    quant = llama_cpp.llama_model_quantize_default_params()
+    assert not quant.dkl_probes
+    tensor = _ggml.ggml_tensor()
+    types = _ggml.GGMLType
+    for width, expected in ((256, types.GGML_TYPE_Q4_K), (97, types.GGML_TYPE_F16)):
+        tensor.ne[0] = width
+        assert llama_cpp.llama_quant_get_fallback_type(ctypes.byref(tensor), types.GGML_TYPE_Q4_K) == expected
+
     mode = llama_cpp.llama_load_mode
     params = llama_cpp.llama_model_default_params()
     read_mode = ctypes.CFUNCTYPE(ctypes.c_int, llama_cpp.llama_model_params)(lambda p: p.load_mode)
@@ -277,7 +289,17 @@ def test_model_load_mode_and_context_queries():
         state = model.__getstate__()
         assert state["no_alloc"] and state["load_mode"] == mode.LLAMA_LOAD_MODE_NONE
         assert model.n_layer_swa() == model._model.n_layer_swa() == llama_cpp.llama_model_n_layer_swa(model.model)
+        assert model.n_embd_nextn() == model._model.n_embd_nextn() == llama_cpp.llama_model_n_embd_nextn(model.model)
+        assert model.uses_kv_rows() is model._ctx.uses_kv_rows() is llama_cpp.llama_uses_kv_rows(model.ctx)
         assert model.n_spans_max() == model._ctx.n_spans_max() == llama_cpp.llama_n_spans_max(model.ctx) > 0
+        assert model.state_seq_compat_id() == model._ctx.state_seq_compat_id() == llama_cpp.llama_state_seq_compat_id(model.ctx)
+        # A vocabulary-only model has no lazy weights or cached experts.
+        dev = _ggml.ggml_backend_dev_by_type(_ggml.GGMLBackendDevType.GGML_BACKEND_DEVICE_TYPE_CPU)
+        assert dev and llama_cpp.llama_get_memory_available() >= 0
+        assert llama_cpp.llama_model_lazy_size(model.model) == 0
+        assert llama_cpp.llama_model_moe_cache_borrow_n_tokens(model.model, dev) == 0
+        assert llama_cpp.llama_get_moe_cache_borrow_size(model.ctx, dev) == 0
+        assert isinstance(llama_cpp.llama_get_compute_shareable(model.ctx), bool)
     with closing(llama_cpp.Llama(**dict(state, no_alloc=False, load_mode=mode.LLAMA_LOAD_MODE_MMAP))) as model:
         assert model.model_params.load_mode == mode.LLAMA_LOAD_MODE_MMAP
 
@@ -640,6 +662,26 @@ def runtime_context(monkeypatch):
         ctx.ctx = None
         ctx._batch_ext_refs = []
         ctx._checkpoint_caches = []
+
+
+def test_nextn_device_row_bounds_and_width(runtime_context, monkeypatch):
+    ctx = runtime_context
+    ctx.model.n_embd_out, ctx.model.n_embd_nextn = lambda: 2, lambda: 8
+    read, write = Mock(return_value=True), Mock(return_value=True)
+    monkeypatch.setattr(internals.llama_cpp, "llama_get_embeddings_nextn_rows", read)
+    monkeypatch.setattr(internals.llama_cpp, "llama_set_embeddings_nextn_rows", write)
+
+    # The last two rows are reserved for the two sequences' pending states.
+    rows = ctx.get_embeddings_nextn_rows(ctx.n_batch(), 2)
+    assert rows.shape == (2, 8) and rows.dtype == np.float32
+    ctx.set_embeddings_nextn_rows(ctx.n_batch(), rows)
+    with pytest.raises(ValueError, match="n_embd_nextn"):
+        ctx.set_embeddings_nextn_rows(0, rows[:, :2])
+    with pytest.raises(ValueError):
+        ctx.get_embeddings_nextn_rows(0, 1 << 64)
+    with pytest.raises(ValueError):
+        ctx.set_embeddings_nextn_rows(ctx.n_batch() + 1, rows)
+    assert read.call_count == write.call_count == 1
 
 
 @pytest.fixture
@@ -1996,7 +2038,7 @@ def test_recurrent_rollback_tail_must_fit_microbatch(mtp_runtime):
 @pytest.mark.parametrize("input_kind", ["token", "embedding"])
 def test_extended_state_batch_matches_native_mtp(mtp_runtime, input_kind):
     model, draft = mtp_runtime
-    width = model._model.n_embd_out()
+    width = model.n_embd_nextn()
     rng = np.random.default_rng(42)
     hidden = rng.normal(0, 0.1, width).astype(np.float32)
     token = model.tokenize(b"Hello", add_bos=True)[0]
